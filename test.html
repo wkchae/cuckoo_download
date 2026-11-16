@@ -254,6 +254,20 @@
 </header>
 
 <div class="container">
+    <!-- 브릿지 폴리필 진단 -->
+    <div class="section">
+        <div class="section-title">브릿지 폴리필 진단</div>
+        <p style="font-size: 0.85rem; color: var(--text-sub); margin-bottom: 12px; line-height: 1.5">
+            앱 내부 WebView에서 실행하세요. 일반 브라우저는 원본 채널(HybridBridge/webkit)이 없어 검증 불가합니다.<br/>
+            실제 구형폰 재현이 아닌, jsToNative 래퍼 누락 상황의 모의 검증입니다.
+        </p>
+        <div class="btn-grid">
+            <button onclick="bridgeDiagnosticStatus()">상태 확인</button>
+            <button id="bridgeDiagBtnMissing" onclick="bridgeDiagnosticMissingThenRecover()">4초 누락 → 복구 테스트</button>
+            <button id="bridgeDiagBtnBio" onclick="bridgeDiagnosticBiometric()">폴리필 생체인증</button>
+        </div>
+    </div>
+
     <!-- 푸시 -->
     <div class="section">
         <div class="section-title">푸시</div>
@@ -1161,6 +1175,225 @@
       input.addEventListener("change", function () {
         const file = input.files && input.files.length > 0 ? input.files[0] : null;
         label.textContent = file ? file.name : "선택 없음";
+      });
+    }
+
+    // --- 브릿지 폴리필 진단 ---
+    // 구형폰의 jsToNative 주입 지연(onPageFinished 이후)을 모의해 프론트 폴리필 경로를 검증한다.
+    var bridgeDiagnosticBusy = false; // 두 액션 버튼 공유 busy 플래그
+    var bridgeDiagnosticSeq = 0;
+
+    // 프론트 폴리필과 동일한 채널 감지 (postMessage 수신자 바인딩 유지)
+    function bridgeDiagnosticChannel() {
+      if (window.HybridBridge && typeof window.HybridBridge.postMessage === "function") {
+        return "HybridBridge";
+      }
+      var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.HybridBridge;
+      if (h && typeof h.postMessage === "function") {
+        return "webkit.messageHandlers.HybridBridge";
+      }
+      return null;
+    }
+
+    // 프론트 폴리필과 동일한 래퍼: {functionName, param} JSON 전송
+    function bridgeDiagnosticMakeWrapper() {
+      return function (functionName, param) {
+        try {
+          var payload = JSON.stringify({ functionName: functionName, param: param || {} });
+          if (window.HybridBridge && typeof window.HybridBridge.postMessage === "function") {
+            window.HybridBridge.postMessage(payload);
+          } else {
+            var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.HybridBridge;
+            if (h && typeof h.postMessage === "function") {
+              h.postMessage(payload);
+            }
+          }
+        } catch (e) {}
+      };
+    }
+
+    function bridgeDiagnosticSetButtons(disabled) {
+      var a = document.getElementById("bridgeDiagBtnMissing");
+      var b = document.getElementById("bridgeDiagBtnBio");
+      if (a) a.disabled = disabled;
+      if (b) b.disabled = disabled;
+    }
+
+    // 상태 확인: typeof만 출력, uniqueId 등 식별값 출력 안 함
+    function bridgeDiagnosticStatus() {
+      var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.HybridBridge;
+      log({
+        jsToNative: typeof window.jsToNative,
+        HybridBridge_postMessage: !!(window.HybridBridge && typeof window.HybridBridge.postMessage === "function"),
+        webkit_handler_postMessage: !!(h && typeof h.postMessage === "function"),
+        channel: bridgeDiagnosticChannel() || "없음",
+      }, "info");
+    }
+
+    // 현재 jsToNative가 undefined이거나 테스트가 만든 래퍼일 때만 원본 복구
+    // (테스트 중 네이티브가 재주입한 함수는 덮어쓰지 않음)
+    function bridgeDiagnosticRestore(original, wrapper) {
+      if (window.jsToNative === undefined || window.jsToNative === wrapper) {
+        window.jsToNative = original;
+      }
+    }
+
+    function bridgeDiagnosticUniqueCallback(prefix) {
+      return prefix + Date.now() + "_" + (++bridgeDiagnosticSeq);
+    }
+
+    // 4초 누락 → 복구 테스트: jsToNative를 임시 제거해 4초 부재를 모의한 뒤
+    // 폴리필 래퍼로 deviceInfo를 보내 응답(resultCode===0)이 오면 PASS
+    function bridgeDiagnosticMissingThenRecover() {
+      if (bridgeDiagnosticBusy) {
+        log("진단 테스트 진행 중 — 완료 후 다시 시도", "info");
+        return Promise.resolve();
+      }
+      if (!bridgeDiagnosticChannel()) {
+        log("FAIL: 채널 없음 — 앱 내부 WebView가 아니면 검증 불가", "error");
+        return Promise.resolve();
+      }
+      bridgeDiagnosticBusy = true;
+      bridgeDiagnosticSetButtons(true);
+      var original = window.jsToNative;
+      var wrapper = null;
+      var pollTimer = null;
+      var waitTimer = null;
+      var cbName = bridgeDiagnosticUniqueCallback("callbackBridgeDiagDeviceInfo");
+      var finished = false;
+
+      return new Promise(function (resolve) {
+        function finish() {
+          if (finished) return;
+          finished = true;
+          if (pollTimer) clearTimeout(pollTimer);
+          if (waitTimer) clearTimeout(waitTimer);
+          try { delete window[cbName]; } catch (e) { window[cbName] = undefined; }
+          bridgeDiagnosticRestore(original, wrapper);
+          resolve();
+        }
+
+        window[cbName] = function (responseData) {
+          var r = responseData || {};
+          if (r.resultCode === 0) {
+            var res = r.result || {};
+            // uniqueId 등 식별값 제외, os/model/appVer 부분집합만 출력
+            log({ resultCode: r.resultCode, os: res.os, model: res.model, appVer: res.appVer }, "success");
+            log("PASS: 폴리필 래퍼로 deviceInfo 응답 수신", "success");
+          } else {
+            // 기기 식별값이 포함될 수 있어 원본 payload는 출력하지 않음
+            log("FAIL: deviceInfo 응답 resultCode=" + r.resultCode, "error");
+          }
+          finish();
+        };
+
+        log("테스트 시작: jsToNative 임시 제거 후 4초 부재 모의 (채널: " + bridgeDiagnosticChannel() + ")", "info");
+        window.jsToNative = undefined;
+        var deadline = Date.now() + 4000;
+
+        function poll() {
+          var cur = window.jsToNative;
+          if (typeof cur === "function" && cur !== wrapper) {
+            // 대기 중 네이티브가 재주입 → 재주입 함수 보존, PASS 아님
+            log("INCONCLUSIVE: 네이티브 재주입 감지, 다시 시도", "error");
+            finish();
+            return;
+          }
+          if (Date.now() >= deadline) {
+            if (!bridgeDiagnosticChannel()) {
+              log("FAIL: 채널 소실 — 폴리필 생성 불가", "error");
+              finish();
+              return;
+            }
+            wrapper = bridgeDiagnosticMakeWrapper();
+            window.jsToNative = wrapper;
+            try { window.hybridBridgeReady = true; } catch (e) {}
+            log("4초 경과: 폴리필 래퍼 생성, deviceInfo 전송", "info");
+            // 동기 응답 채널 대비: 전송 전에 타임아웃 타이머를 먼저 예약
+            waitTimer = setTimeout(function () {
+              log("FAIL: deviceInfo 응답 타임아웃(10초)", "error");
+              finish();
+            }, 10000);
+            try {
+              window.jsToNative("deviceInfo", { callback: cbName });
+            } catch (e) {
+              log("FAIL: 전송 오류 " + e.message, "error");
+              finish();
+              return;
+            }
+            return;
+          }
+          pollTimer = setTimeout(poll, 50);
+        }
+        poll();
+      }).finally(function () {
+        bridgeDiagnosticBusy = false;
+        bridgeDiagnosticSetButtons(false);
+      });
+    }
+
+    // 폴리필 생체인증: 버튼 클릭(명시적 사용자 제스처) 시에만 호출.
+    // 임시 폴리필 래퍼로 biometric을 보내 응답이 오는지 확인 (최대 60초 대기).
+    // resultCode!==0(취소/오류)도 전송 경로는 정상이므로 응답 수신으로만 보고한다.
+    function bridgeDiagnosticBiometric() {
+      if (bridgeDiagnosticBusy) {
+        log("진단 테스트 진행 중 — 완료 후 다시 시도", "info");
+        return Promise.resolve();
+      }
+      if (!bridgeDiagnosticChannel()) {
+        log("FAIL: 채널 없음 — 앱 내부 WebView가 아니면 검증 불가", "error");
+        return Promise.resolve();
+      }
+      bridgeDiagnosticBusy = true;
+      bridgeDiagnosticSetButtons(true);
+      var original = window.jsToNative;
+      var wrapper = bridgeDiagnosticMakeWrapper();
+      var waitTimer = null;
+      var cbName = bridgeDiagnosticUniqueCallback("callbackBridgeDiagBiometric");
+      var finished = false;
+
+      return new Promise(function (resolve) {
+        function finish() {
+          if (finished) return;
+          finished = true;
+          if (waitTimer) clearTimeout(waitTimer);
+          try { delete window[cbName]; } catch (e) { window[cbName] = undefined; }
+          bridgeDiagnosticRestore(original, wrapper);
+          resolve();
+        }
+
+        window[cbName] = function (responseData) {
+          var r = responseData || {};
+          if (r.resultCode === 0) {
+            log({ resultCode: r.resultCode }, "success");
+            log("PASS: 폴리필 래퍼로 biometric 응답 수신(resultCode=0)", "success");
+          } else {
+            // 취소/오류도 응답 수신 자체는 전송 경로 정상을 의미
+            log(responseData, "info");
+            log("응답 수신(resultCode=" + r.resultCode + ") — 전송 경로 정상, 인증 실패/취소", "info");
+          }
+          finish();
+        };
+
+        log("테스트 시작: jsToNative 임시 제거 후 폴리필 래퍼로 biometric 호출", "info");
+        window.jsToNative = undefined;
+        window.jsToNative = wrapper;
+        try { window.hybridBridgeReady = true; } catch (e) {}
+        // 동기 응답 채널 대비: 전송 전에 타임아웃 타이머를 먼저 예약
+        waitTimer = setTimeout(function () {
+          log("FAIL: biometric 응답 타임아웃(60초)", "error");
+          finish();
+        }, 60000);
+        try {
+          window.jsToNative("biometric", { title: "생체인증을 해주세요", callback: cbName });
+        } catch (e) {
+          log("FAIL: 전송 오류 " + e.message, "error");
+          finish();
+          return;
+        }
+      }).finally(function () {
+        bridgeDiagnosticBusy = false;
+        bridgeDiagnosticSetButtons(false);
       });
     }
 
