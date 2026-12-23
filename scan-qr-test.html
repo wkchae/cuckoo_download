@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>바코드 스캔 테스트</title>
+  <style>
+    :root { color-scheme: light; --ink: #132e2a; --accent: #005f50; --paper: #f3f7ef; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 1rem/1.5 "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; }
+    main { max-width: 32rem; margin: 0 auto; padding: 2.5rem 1.25rem; }
+    h1 { margin: .25rem 0 1.5rem; font-size: clamp(1.75rem, 6vw, 2.5rem); }
+    code { color: var(--accent); }
+    button { width: 100%; min-height: 48px; padding: .75rem; border: 0; border-radius: .375rem; background: var(--accent); color: white; font: inherit; font-weight: bold; cursor: pointer; }
+    button:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+    #scan-result { display: block; min-height: 1.5em; padding: .75rem 1rem; border-left: 4px solid var(--accent); background: #fff; font: 1.125rem/1.5 monospace; overflow-wrap: anywhere; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <main>
+    <code>iOS / scanQRCode</code>
+    <h1>바코드 스캔 테스트</h1>
+    <button id="scan" type="button">바코드 스캔</button>
+    <p id="status" role="status">앱 웹뷰에서 버튼을 눌러 스캔하세요.</p>
+    <h2>인식 값</h2>
+    <output id="scan-result" aria-label="바코드 인식 값">—</output>
+  </main>
+  <script>
+    const status = document.getElementById('status');
+    const result = document.getElementById('scan-result');
+
+    window.onBarcodeScanResult = (payload) => {
+      let response;
+      try {
+        response = JSON.parse(payload);
+      } catch (error) {
+        status.textContent = '스캔 응답을 읽을 수 없습니다.';
+        console.error('scanQRCode callback:', error);
+        return;
+      }
+      if (response && response.resultCode === 0 && typeof response.result === 'string') {
+        result.textContent = response.result;
+        status.textContent = '스캔 완료';
+        console.log('scanQRCode result:', response.result);
+      } else if (response && response.resultCode === 1) {
+        status.textContent = '스캔 취소';
+      } else {
+        status.textContent = '예상하지 못한 스캔 응답입니다.';
+      }
+    };
+
+    document.getElementById('scan').addEventListener('click', () => {
+      status.textContent = '스캐너를 여는 중…';
+      result.textContent = '—';
+      const params = encodeURIComponent(JSON.stringify({ callback: 'onBarcodeScanResult' }));
+      window.location.href = `IOS:/SPLIT/:toApp:/SPLIT/:scanQRCode:/SPLIT/:${params}`;
+    });
+  </script>
+</body>
+</html>
